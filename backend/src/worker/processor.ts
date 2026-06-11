@@ -51,6 +51,9 @@ export async function processSendJob(job: Job<SendJob>): Promise<void> {
   if (row.status !== 'pending') {
     return;
   }
+  if (row.sequence_status === 'paused') {
+    return;
+  }
   if (row.prospect_status !== 'active') {
     await pool.execute(
       "UPDATE scheduled_emails SET status='skipped' WHERE id=?",

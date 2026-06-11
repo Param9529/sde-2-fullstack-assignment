@@ -79,14 +79,78 @@ export async function scheduleSequence(opts: ScheduleOpts): Promise<ScheduleResu
  * candidate is expected to finish.)
  */
 export async function resumeSequence(sequenceId: number): Promise<ScheduleResult> {
-  // TODO(candidate): implement.
-  // Hints:
-  //  - SELECT pending scheduled_emails for this sequence ordered by id
-  //  - bucket them by prospect; the first one in each bucket fires after
-  //    step1.delay_days from now, subsequent ones cascade by their step delay
-  //  - respect remainingBudget() per mailbox so we don't queue past today's quota
-  void sequenceId;
-  return { scheduled: 0, skipped: 0 };
+  const [rows] = await pool.execute<RowDataPacket[]>(
+    `SELECT se.id, se.prospect_id, se.mailbox_id, st.delay_days 
+       FROM scheduled_emails se
+       JOIN sequence_steps st ON st.id = se.step_id
+      WHERE se.sequence_id = ? AND se.status = 'pending'
+      ORDER BY se.prospect_id ASC, se.id ASC`,
+    [sequenceId],
+  );
+
+  let scheduled = 0;
+  let skipped = 0;
+
+  if (rows.length === 0) return { scheduled, skipped };
+
+  const { remainingBudget } = await import('../mailboxes/rateLimiter');
+  
+  // Track remaining budget per mailbox to avoid queuing past today's quota
+  const mailboxBudgets = new Map<number, { daily: number; hourly: number }>();
+  for (const row of rows) {
+    if (!mailboxBudgets.has(row.mailbox_id)) {
+      const budget = await remainingBudget(row.mailbox_id);
+      mailboxBudgets.set(row.mailbox_id, budget || { daily: 0, hourly: 0 });
+    }
+  }
+
+  const now = Date.now();
+  
+  // Group by prospect
+  const prospects = new Map<number, typeof rows>();
+  for (const row of rows) {
+    if (!prospects.has(row.prospect_id)) prospects.set(row.prospect_id, []);
+    prospects.get(row.prospect_id)!.push(row);
+  }
+
+  for (const [prospectId, pendingEmails] of prospects.entries()) {
+    let previousTime = now;
+    
+    for (let i = 0; i < pendingEmails.length; i++) {
+      const email = pendingEmails[i];
+      const budget = mailboxBudgets.get(email.mailbox_id)!;
+      
+      const delayMs = email.delay_days * 24 * 60 * 60 * 1000;
+      let scheduledAt = new Date(previousTime + delayMs);
+      
+      // If we are out of daily budget and trying to schedule for today, push it to tomorrow
+      if (scheduledAt.toDateString() === new Date(now).toDateString()) {
+        if (budget.daily <= 0) {
+          // Push to tomorrow
+          scheduledAt = new Date(now + 24 * 60 * 60 * 1000);
+        } else {
+          budget.daily--;
+        }
+      }
+
+      await pool.execute(
+        'UPDATE scheduled_emails SET scheduled_at = ? WHERE id = ?',
+        [scheduledAt, email.id]
+      );
+
+      const delay = Math.max(0, scheduledAt.getTime() - now);
+      await sendQueue.add(
+        'send',
+        { scheduledEmailId: email.id },
+        { delay, jobId: `se-${email.id}` },
+      );
+      
+      scheduled++;
+      previousTime = scheduledAt.getTime();
+    }
+  }
+
+  return { scheduled, skipped };
 }
 
 async function pickMailboxForSequence(sequenceId: number): Promise<number> {

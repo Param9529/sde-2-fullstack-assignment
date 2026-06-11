@@ -47,24 +47,41 @@ export async function checkAndIncrement(mailboxId: number): Promise<CheckResult>
   const mailbox = await getMailbox(mailboxId);
   if (!mailbox) return { allowed: false, reason: 'daily' };
 
+  const LUA_SCRIPT = `
+    local dailyCount = tonumber(redis.call('GET', KEYS[1]) or '0')
+    local hourlyCount = tonumber(redis.call('GET', KEYS[2]) or '0')
+    local dailyLimit = tonumber(ARGV[1])
+    local hourlyLimit = tonumber(ARGV[2])
+
+    if dailyCount >= dailyLimit then return 'daily' end
+    if hourlyCount >= hourlyLimit then return 'hourly' end
+
+    local newDaily = redis.call('INCR', KEYS[1])
+    if newDaily == 1 then redis.call('EXPIRE', KEYS[1], 86400) end
+
+    local newHourly = redis.call('INCR', KEYS[2])
+    if newHourly == 1 then redis.call('EXPIRE', KEYS[2], 3600) end
+
+    return 'ok'
+  `;
+
   const dKey = dayKey(mailboxId);
   const hKey = hourKey(mailboxId);
 
-  const dailyRaw = await redis.get(dKey);
-  const hourlyRaw = await redis.get(hKey);
-  const dailyCount = parseInt(dailyRaw ?? '0', 10);
-  const hourlyCount = parseInt(hourlyRaw ?? '0', 10);
+  const result = await redis.eval(
+    LUA_SCRIPT, 
+    2, 
+    dKey, 
+    hKey, 
+    mailbox.daily_limit, 
+    mailbox.hourly_limit
+  );
 
-  if (dailyCount > mailbox.daily_limit) return { allowed: false, reason: 'daily' };
-  if (hourlyCount > mailbox.hourly_limit) return { allowed: false, reason: 'hourly' };
-
-  const newDaily = await redis.incr(dKey);
-  if (newDaily === 1) await redis.expire(dKey, 86400);
-
-  const newHourly = await redis.incr(hKey);
-  if (newHourly === 1) await redis.expire(hKey, 3600);
-
-  return { allowed: true };
+  if (result === 'ok') {
+    return { allowed: true };
+  } else {
+    return { allowed: false, reason: result as LimitReason };
+  }
 }
 
 export interface QuotaSnapshot {
