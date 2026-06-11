@@ -154,12 +154,13 @@ export async function resumeSequence(sequenceId: number): Promise<ScheduleResult
 }
 
 async function pickMailboxForSequence(sequenceId: number): Promise<number> {
+  // Load Balancing Fix: Use RAND() instead of always picking the first mailbox
   const [rows] = await pool.execute<RowDataPacket[]>(
     `SELECT m.id
        FROM sequences s
        JOIN mailboxes m ON m.user_id = s.user_id
       WHERE s.id = ?
-      ORDER BY m.id ASC
+      ORDER BY RAND()
       LIMIT 1`,
     [sequenceId],
   );
@@ -171,15 +172,18 @@ async function pickMailboxForSequence(sequenceId: number): Promise<number> {
 
 export async function cancelDelayedJobs(sequenceId: number): Promise<number> {
   const jobs = await sendQueue.getDelayed(0, 5000);
+  
+  // N+1 Query Fix: Fetch all relevant IDs in a single query instead of querying per job
+  const [rows] = await pool.execute<RowDataPacket[]>(
+    'SELECT id FROM scheduled_emails WHERE sequence_id = ?',
+    [sequenceId],
+  );
+  const sequenceEmailIds = new Set(rows.map(r => r.id));
+
   let cancelled = 0;
   for (const job of jobs) {
     const seId = job.data?.scheduledEmailId as number | undefined;
-    if (!seId) continue;
-    const [rows] = await pool.execute<RowDataPacket[]>(
-      'SELECT sequence_id FROM scheduled_emails WHERE id = ? LIMIT 1',
-      [seId],
-    );
-    if (rows[0]?.sequence_id === sequenceId) {
+    if (seId && sequenceEmailIds.has(seId)) {
       await job.remove();
       cancelled++;
     }

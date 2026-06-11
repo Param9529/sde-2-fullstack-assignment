@@ -53,6 +53,11 @@ const stepSchema = z.object({
 router.post('/:id/steps', async (req: AuthedRequest, res) => {
   const seq = await getSequenceForUser(Number(req.params.id), req.userId!);
   if (!seq) return res.status(404).json({ error: 'not_found' });
+  
+  if (seq.status === 'active') {
+    return res.status(400).json({ error: 'cannot_modify_active_sequence', message: 'Pause the sequence to add new steps.' });
+  }
+
   const parsed = stepSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid_input' });
   const { step_order, delay_days, subject, body } = parsed.data;
@@ -80,6 +85,16 @@ router.get('/:id/scheduled-emails', async (req: AuthedRequest, res) => {
 router.post('/:id/schedule', async (req: AuthedRequest, res) => {
   const seq = await getSequenceForUser(Number(req.params.id), req.userId!);
   if (!seq) return res.status(404).json({ error: 'not_found' });
+
+  // Idempotency Check: Prevent duplicate scheduling
+  const [existing] = await pool.execute<RowDataPacket[]>(
+    'SELECT id FROM scheduled_emails WHERE sequence_id = ? LIMIT 1',
+    [seq.id]
+  );
+  if (existing.length > 0) {
+    return res.status(409).json({ error: 'already_scheduled' });
+  }
+
   const result = await scheduleSequence({ sequenceId: seq.id });
   res.json(result);
 });

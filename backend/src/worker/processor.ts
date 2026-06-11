@@ -84,11 +84,6 @@ export async function processSendJob(job: Job<SendJob>): Promise<void> {
     throw new Error(`rate_limited:${check.reason}`);
   }
 
-  await pool.execute(
-    'INSERT INTO send_logs (scheduled_email_id, mailbox_id, status, message) VALUES (?, ?, ?, ?)',
-    [row.id, row.mailbox_id, 'sent', 'Email dispatched'],
-  );
-
   try {
     await send({
       from: row.mailbox_email,
@@ -100,11 +95,22 @@ export async function processSendJob(job: Job<SendJob>): Promise<void> {
       "UPDATE scheduled_emails SET status='sent', sent_at=NOW() WHERE id = ?",
       [row.id],
     );
+    await pool.execute(
+      'INSERT INTO send_logs (scheduled_email_id, mailbox_id, status, message) VALUES (?, ?, ?, ?)',
+      [row.id, row.mailbox_id, 'sent', 'Email dispatched'],
+    );
   } catch (err) {
     const message = (err as Error).message;
+    
+    // Check if this is the absolute last attempt BullMQ will make
+    const maxAttempts = job.opts.attempts || 1;
+    const isLastAttempt = job.attemptsMade >= maxAttempts;
+    
+    const nextStatus = isLastAttempt ? 'failed' : 'pending';
+
     await pool.execute(
-      "UPDATE scheduled_emails SET status='failed', last_error=? WHERE id = ?",
-      [message, row.id],
+      "UPDATE scheduled_emails SET status=?, last_error=? WHERE id = ?",
+      [nextStatus, message, row.id],
     );
     throw err;
   }
